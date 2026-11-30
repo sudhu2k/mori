@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (e73ccc53) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (f29ea085) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=b60e43e2"></script>
+      <script src="_static/documentation_options.js?v=6dca47e4"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -314,7 +314,7 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_SSD_READ_LEASE_MS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">3000</span></code></p></td>
 <td><p>ms</p></td>
-<td><p>Read lease of an SSD backend. It has to cover an SSD read plus the RDMA, not just the RDMA, and it is also how long a staging page stays claimed, so it sets the backend’s read concurrency against its fixed staging arena: shortening it frees pages sooner and costs read coalescing. Read once per process; <code class="docutils literal notranslate"><span class="pre">min_allowed=1</span></code>.</p></td>
+<td><p>Read lease of an SSD backend. It has to cover an SSD read plus the RDMA, not just the RDMA, and it is also how long a staging page stays claimed, so it sets the backend’s read concurrency against its fixed staging arena: shortening it frees pages sooner and costs read coalescing. It is an upper bound for a remote reader that reports back (<code class="docutils literal notranslate"><span class="pre">UMBP_REMOTE_READ_VALIDATE</span></code>): its staging is released when it reports, and the full lease is spent only on a reader that never does (an older build, a reader that died, validation switched off). Read once per process; <code class="docutils literal notranslate"><span class="pre">min_allowed=1</span></code>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_RESOLVE_BUSY_TIMEOUT_MS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">30000</span></code></p></td>
@@ -324,7 +324,7 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_REMOTE_READ_VALIDATE</span></code></p></td>
 <td><p>on</p></td>
 <td><p>bool</p></td>
-<td><p>Check-after-read for remote gets (#749). The peer’s read lease (<code class="docutils literal notranslate"><span class="pre">UMBP_DRAM_READ_LEASE_MS</span></code> / <code class="docutils literal notranslate"><span class="pre">UMBP_SSD_READ_LEASE_MS</span></code>) is only a timer, so after each remote batch’s RDMA read the reader sends one <code class="docutils literal notranslate"><span class="pre">ValidateReads</span></code> RPC asking whether every copy it read is still the one the peer resolved; a copy that was freed or refilled meanwhile becomes a miss instead of another key’s bytes, counted in <code class="docutils literal notranslate"><span class="pre">mori_umbp_client_remote_get_dropped_total{reason=&quot;stale&quot;}</span></code>. Fails closed: an RPC error drops the batch’s reads as <code class="docutils literal notranslate"><span class="pre">reason=&quot;unverified&quot;</span></code>. Skipped for a peer that stamps no generations (an older build). The RPC deadline is <code class="docutils literal notranslate"><span class="pre">UMBP_RESOLVE_BUSY_TIMEOUT_MS</span></code>. <code class="docutils literal notranslate"><span class="pre">0</span></code> disables the check — meant for measuring its cost, since it reopens the stale-read window. Read once per process.</p></td>
+<td><p>Check-after-read for remote gets (#749). The peer’s read lease (<code class="docutils literal notranslate"><span class="pre">UMBP_DRAM_READ_LEASE_MS</span></code> / <code class="docutils literal notranslate"><span class="pre">UMBP_SSD_READ_LEASE_MS</span></code>) is only a timer, so after each remote batch’s RDMA read the reader sends one <code class="docutils literal notranslate"><span class="pre">ValidateReads</span></code> RPC asking whether every copy it read is still the one the peer resolved; a copy that was freed or refilled meanwhile becomes a miss instead of another key’s bytes, counted in <code class="docutils literal notranslate"><span class="pre">mori_umbp_client_remote_get_dropped_total{reason=&quot;stale&quot;}</span></code>. Fails closed: an RPC error drops the batch’s reads as <code class="docutils literal notranslate"><span class="pre">reason=&quot;unverified&quot;</span></code>. Skipped for a peer that stamps no generations (an older build). The same RPC tells the peer the reader is done with every copy it resolved, read or not, so an SSD backend expires the staging lease as soon as its last remote reader has reported instead of holding the span for the whole <code class="docutils literal notranslate"><span class="pre">UMBP_SSD_READ_LEASE_MS</span></code> (counted in the SSD medium’s <code class="docutils literal notranslate"><span class="pre">staging_reader_release</span></code> event). The RPC deadline is <code class="docutils literal notranslate"><span class="pre">UMBP_RESOLVE_BUSY_TIMEOUT_MS</span></code>. <code class="docutils literal notranslate"><span class="pre">0</span></code> disables the check and with it the early release — meant for measuring its cost, since it reopens the stale-read window. Read once per process.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_RPC_SHUTDOWN_TIMEOUT_MS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">3000</span></code></p></td>
@@ -415,6 +415,16 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 <td><p>bool</p></td>
 <td><p>Lay the ranged scratch arenas out by NUMA node: each arena’s bytes are split evenly over the nodes that have GPUs, each part bound to its node and registered on its own, and a remote ranged call stages through the part on its caller buffer’s node (a GPU’s node for device memory). Its RDMA leg then runs on that node’s NICs and the copy into the GPU stays on its socket; total memory is unchanged. A node whose part cannot be allocated on it falls back to one arena per direction. <code class="docutils literal notranslate"><span class="pre">0</span></code> keeps one arena per direction. Standalone server binary only.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>bool</p></td>
+<td><p>Carry copies between this node’s own <strong>registered</strong> host buffer and <strong>registered</strong> GPU buffer on the NIC (mori-io loopback, the GPU initiating: a pull into the GPU, a push out of it) instead of the copy engine or the gather kernel. Chosen <strong>per item by size</strong>: an item of at least <code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY_MIN_BYTES</span></code> goes to the NIC, a smaller one stays with the copy engine / gather kernel, so one batch can use both. Frees the GPU’s compute units; costs NIC and PCIe bandwidth that remote traffic shares. <strong>Not faster</strong> than the gather kernel on the measured shapes (MI355X, 2 NICs, GPU idle): ~6-23% slower at 37-42 KiB fragments, 1.3-1.9x slower at 8 KiB. Needs both buffers registered with mori-io, and the host side kept to a region the NIC fully translates: on AINIC firmware before 1.117.5-a-190 use hugepages or keep a 4 KiB-page region within 1 GiB, or the NIC silently writes the wrong place. Tune with the <code class="docutils literal notranslate"><span class="pre">MORI_IO_*</span></code> knobs (QP count, NICs per transfer). Read once at <code class="docutils literal notranslate"><span class="pre">PoolClient::Init</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY_MIN_BYTES</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">32768</span></code></p></td>
+<td><p>bytes</p></td>
+<td><p>Smallest item <code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY</span></code> sends to the NIC; <code class="docutils literal notranslate"><span class="pre">0</span></code> sends every item. Below ~32 KiB the NIC loses to the gather kernel by more than a quarter. Ignored unless <code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY=1</span></code>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_MEDIUM</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">DRAM</span></code></p></td>
@@ -649,8 +659,7 @@ win. Set them before constructing the config — they are read once, there.</p>
 <section id="deployment-launcher-env-vars">
 <h2>Deployment / launcher env vars<a class="headerlink" href="#deployment-launcher-env-vars" title="Link to this heading"></a></h2>
 <p>Not parsed by the C++ library directly. These are consumed by the
-SGLang / hicache wrappers and <code class="docutils literal notranslate"><span class="pre">src/umbp/scripts/run_umbp_single_node_hicache.sh</span></code>
-to construct the
+SGLang / hicache wrappers to construct the
 <code class="docutils literal notranslate"><span class="pre">UMBPDistributedConfig</span></code> plumbed into the C++ side. Listed here so
 operators can find them in one place.</p>
 <table class="docutils align-default">
@@ -744,7 +753,7 @@ entire process.</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-11-18.
+      <span class="lastupdated">Last updated on 2026-11-30.
       </span></p>
   </div>
 
