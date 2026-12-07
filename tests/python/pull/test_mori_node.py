@@ -32,6 +32,7 @@ import threading
 import time
 import types
 from collections import deque
+from typing import ClassVar
 
 import pytest
 import torch
@@ -158,7 +159,7 @@ def test_plan_node_reads_local_trainers_without_mirrors(monkeypatch):
     second = _ROWS.clone()
     second[:, 0] += 2
     two = Plan(plan.dst_names, plan.src_names, torch.cat([_ROWS, second]))
-    kw = dict(groups=[[0, 1], [2, 3]])
+    kw = {"groups": [[0, 1], [2, 3]]}
     later = plan_node(
         two, _exports(), [2, 3], [0, 1], _SMALL, **kw, groups_local=[[0, 1], []]
     )
@@ -812,7 +813,7 @@ def test_node_sync_stages_checkpoint_tensors_for_load(mori, monkeypatch, direct)
                     torch.cuda.synchronize()
                 group.barrier.wait()
                 loaded: dict[str, torch.Tensor] = {}
-                st = r.sync(lambda ws: loaded.update(ws), verify=True)
+                st = r.sync(lambda ws, loaded=loaded: loaded.update(ws), verify=True)
                 group.barrier.wait()
                 assert st["load_s"] >= 0 and sorted(loaded) == sorted(
                     f"d{q}" for q in set(rows[:, 3].tolist())
@@ -979,7 +980,7 @@ class _StallingEngine(_Engine):
     batch_read blocks for ``stall_s``, like MORI's setup on first use."""
 
     stall_s = 1.5
-    stalled: list = []
+    stalled: ClassVar[list] = []
 
     def __init__(self, name, cfg):
         self.name = name
@@ -1107,7 +1108,7 @@ def test_advance_batch_soft_timeout(monkeypatch):
     r.window = 1
     r.calls = [object()]  # unused once next is past
     r.debug = False
-    r._sync = s = {
+    r._sync = {
         "next": 1,
         "inflight": deque([(_Stuck(),)]),
         "inflight_t": deque([time.perf_counter() - 1.0]),

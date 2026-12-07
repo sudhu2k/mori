@@ -20,6 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import itertools
 from collections import defaultdict
 
 from mori.pull.plan.relay import plan_relay
@@ -53,7 +54,7 @@ def test_matching_expert_layouts_spread_over_relays():
         pieces[r].append((off, n))
     for r, ps in pieces.items():
         ps.sort()
-        assert all(a[0] + a[1] <= b[0] for a, b in zip(ps, ps[1:]))
+        assert all(a[0] + a[1] <= b[0] for a, b in itertools.pairwise(ps))
         assert ps[-1][0] + ps[-1][1] <= rows[r][3]
 
 

@@ -23,6 +23,7 @@
 """``shard_sources``: a plan for whole trainer parameters, rewritten for data-parallel
 ranks that each keep a byte range, reads the same bytes into every destination."""
 
+import itertools
 import random
 
 import pytest
@@ -35,7 +36,7 @@ def _cuts(n: int, k: int, rng: random.Random) -> list[tuple[int, int]]:
     """``k`` contiguous ranges over ``[0, n)``, some possibly empty."""
     at = sorted(rng.randint(0, n) for _ in range(k - 1))
     edges = [0, *at, n]
-    return list(zip(edges, edges[1:]))
+    return list(itertools.pairwise(edges))
 
 
 def _random_plan(

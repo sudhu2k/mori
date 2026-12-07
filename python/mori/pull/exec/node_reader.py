@@ -355,7 +355,7 @@ class MoriNodeReader:
             sum(k[3] for k in self.entries if src_rail[k[0]] == self.rail)
         )
         self.window = max(
-            1, int(window or int(os.environ.get("MORI_PULL_RDMA_WINDOW", 3)))
+            1, int(window or int(os.environ.get("MORI_PULL_RDMA_WINDOW", "3")))
         )
         # A thread of its own issues and flags the network batches, so a long batch_read
         # on the reading thread can't hold back the batches other ranks wait on.
@@ -526,7 +526,7 @@ class MoriNodeReader:
         vLLM parameters, for the sentinel count after a sync."""
         node, me = self.node, self.me
         self.debug_delay = (
-            float(os.environ.get("MORI_PULL_NODE_DEBUG_DELAY_MS", 20)) / 1e3
+            float(os.environ.get("MORI_PULL_NODE_DEBUG_DELAY_MS", "20")) / 1e3
         )
         self.names = (plan.src_names, plan.dst_names)
         n = self.mirror.numel() // _DEBUG_CHUNK
@@ -1004,7 +1004,7 @@ class MoriNodeReader:
         seconds = time.perf_counter() - t0
         self.version = v
         self.timeline = list(zip(s["issued"], s["ready"]))
-        if seconds > float(os.environ.get("MORI_PULL_SLOW_SYNC_S", 2.0)):
+        if seconds > float(os.environ.get("MORI_PULL_SLOW_SYNC_S", "2.0")):
             logger.warning(
                 "%s",
                 self.report(

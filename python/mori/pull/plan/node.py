@@ -50,6 +50,7 @@ previous version. There is no barrier.
 from __future__ import annotations
 
 import bisect
+import itertools
 import math
 import os
 from collections import defaultdict
@@ -79,11 +80,11 @@ _ALIGN = 256
 
 
 def small_row_bytes() -> int:
-    return int(os.environ.get("MORI_PULL_SMALL_ROW_KB", 64)) << 10
+    return int(os.environ.get("MORI_PULL_SMALL_ROW_KB", "64")) << 10
 
 
 def batch_bytes() -> int:
-    return int(os.environ.get("MORI_PULL_RDMA_BATCH_MB", 256)) << 20
+    return int(os.environ.get("MORI_PULL_RDMA_BATCH_MB", "256")) << 20
 
 
 def in_place_enabled() -> bool:
@@ -464,7 +465,7 @@ def _plan_packing(
                 break
             b = g[0][0]
             iv = sorted((k[0] - b, k[0] - b + k[2]) for k in g)
-            if iv[-1][1] > ss or any(a[1] > c[0] for a, c in zip(iv, iv[1:])):
+            if iv[-1][1] > ss or any(a[1] > c[0] for a, c in itertools.pairwise(iv)):
                 good = False
                 break
         if good:

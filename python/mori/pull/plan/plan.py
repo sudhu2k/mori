@@ -465,7 +465,7 @@ def shard_sources(plan: Plan, shards: Mapping[int, Mapping[str, tuple]]) -> Plan
             continue
         los, got = owners_of(s, lname)
 
-        def owner(x: int) -> tuple[int, int, int]:
+        def owner(x: int, los=los, got=got, lname=lname) -> tuple[int, int, int]:
             j = bisect.bisect_right(los, x) - 1
             if j < 0 or not got[j][0] <= x < got[j][1]:
                 raise ValueError(f"{lname}: byte {x} is kept by no rank of its group")

@@ -58,9 +58,9 @@ def _stat(xs: list[float]) -> dict:
 def p2p_reference() -> None:
     """Torch peer copies: what the XGMI hardware gives with no MORI in the way."""
     n = torch.cuda.device_count()
-    size = int(float(os.environ.get("SRC_GIB", 4)) * GIB)
-    iters = int(os.environ.get("ITERS", 5))
-    n_src, n_dst = int(os.environ.get("N_SRC", 4)), int(os.environ.get("N_DST", 4))
+    size = int(float(os.environ.get("SRC_GIB", "4")) * GIB)
+    iters = int(os.environ.get("ITERS", "5"))
+    n_src, n_dst = int(os.environ.get("N_SRC", "4")), int(os.environ.get("N_DST", "4"))
     assert n >= n_src + n_dst, f"need {n_src + n_dst} GPUs, have {n}"
     src = [
         torch.empty(size, dtype=torch.uint8, device=f"cuda:{i}") for i in range(n_src)
@@ -116,12 +116,12 @@ def mori_bench() -> None:
 
     dist.init_process_group("gloo")
     rank, world = dist.get_rank(), dist.get_world_size()
-    n_src, n_dst = int(os.environ.get("N_SRC", 4)), int(os.environ.get("N_DST", 4))
+    n_src, n_dst = int(os.environ.get("N_SRC", "4")), int(os.environ.get("N_DST", "4"))
     assert world >= n_src + n_dst
-    size = int(float(os.environ.get("SRC_GIB", 4)) * GIB)
-    iters = int(os.environ.get("ITERS", 5))
+    size = int(float(os.environ.get("SRC_GIB", "4")) * GIB)
+    iters = int(os.environ.get("ITERS", "5"))
     chunks = [int(c * MIB) for c in _env_list("CHUNKS_MIB", "1,4,16,64,256")]
-    streams = int(os.environ.get("NUM_STREAMS", 64))
+    streams = int(os.environ.get("NUM_STREAMS", "64"))
     is_src, is_dst = rank < n_src, n_src <= rank < n_src + n_dst
     torch.cuda.set_device(rank)
 
@@ -254,7 +254,6 @@ def mori_bench() -> None:
         (1536, 6144, 2048),
         (16384, 65536, 1024),
     ):
-        per = row * nrows
         n_calls = max(1, (quarter // 4) // (pitch * nrows))
 
         def build(slot, row=row, pitch=pitch, nrows=nrows, n_calls=n_calls):

@@ -57,11 +57,11 @@ def main() -> None:
     local = int(os.environ["LOCAL_RANK"])
     node = rank // 8
     torch.cuda.set_device(local)
-    net = int(float(os.environ.get("NET_GIB", 2)) * GIB)
-    xg = int(float(os.environ.get("XGMI_MIB", 1536)) * MIB)
-    split = int(os.environ.get("SPLIT", 4))
-    iters = int(os.environ.get("ITERS", 5))
-    net_chunk = int(float(os.environ.get("NET_CHUNK_MIB", 64)) * MIB)
+    net = int(float(os.environ.get("NET_GIB", "2")) * GIB)
+    xg = int(float(os.environ.get("XGMI_MIB", "1536")) * MIB)
+    split = int(os.environ.get("SPLIT", "4"))
+    iters = int(os.environ.get("ITERS", "5"))
+    net_chunk = int(float(os.environ.get("NET_CHUNK_MIB", "64")) * MIB)
     host = os.environ[f"RDMA_HOST_{node}"]
 
     rdma = _new_engine(f"conc-rdma{local}", 64, rdma_host=host)

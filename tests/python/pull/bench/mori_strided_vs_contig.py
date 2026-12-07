@@ -63,20 +63,20 @@ def main() -> None:
 
     dist.init_process_group("gloo")
     rank, world = dist.get_rank(), dist.get_world_size()
-    n_src, n_dst = int(os.environ.get("N_SRC", 4)), int(os.environ.get("N_DST", 4))
+    n_src, n_dst = int(os.environ.get("N_SRC", "4")), int(os.environ.get("N_DST", "4"))
     assert world >= n_src + n_dst
     payload = int(
-        float(os.environ.get("PAYLOAD_MIB", 256)) * MIB
+        float(os.environ.get("PAYLOAD_MIB", "256")) * MIB
     )  # per (reader, source)
-    split = int(os.environ.get("SPLIT", 4))
+    split = int(os.environ.get("SPLIT", "4"))
     rows_list = [
         int(x)
         for x in os.environ.get("ROWS", "256,1024,4096,16384,65536,262144").split(",")
     ]
-    entry_rows = int(os.environ.get("ENTRY_ROWS", 2048))
-    max_entries = int(os.environ.get("MAX_PER_ROW_ENTRIES", 200000))
-    iters = int(os.environ.get("ITERS", 7))
-    chunk = int(float(os.environ.get("CONTIG_CHUNK_MIB", 16)) * MIB)
+    entry_rows = int(os.environ.get("ENTRY_ROWS", "2048"))
+    max_entries = int(os.environ.get("MAX_PER_ROW_ENTRIES", "200000"))
+    iters = int(os.environ.get("ITERS", "7"))
+    chunk = int(float(os.environ.get("CONTIG_CHUNK_MIB", "16")) * MIB)
     is_src, is_dst = rank < n_src, n_src <= rank < n_src + n_dst
     torch.cuda.set_device(rank)
 

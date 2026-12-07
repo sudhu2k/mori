@@ -56,7 +56,7 @@ import torch.multiprocessing as mp
 E, H, I = 16, 2048, 768
 W13B, W2B = E * 2 * I * H * 2, E * H * I * 2
 LAYER = W13B + W2B
-NGPU = int(os.environ.get("NGPU", 8))
+NGPU = int(os.environ.get("NGPU", "8"))
 
 
 def fill(t, seed):

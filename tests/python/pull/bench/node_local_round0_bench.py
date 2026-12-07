@@ -41,6 +41,7 @@ two nodes (see ``run_node_local_round0_bench.sh``).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -67,12 +68,10 @@ def _node_ip() -> str:
             return ray.util.get_node_ip_address()
     except ImportError:
         pass
-    try:
+    with contextlib.suppress(Exception):
         from ray._private.services import get_node_ip_address
 
         return get_node_ip_address()
-    except Exception:
-        pass
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("10.255.255.255", 1))
@@ -84,7 +83,7 @@ def _node_ip() -> str:
 
 
 def _sizes(plan: Plan, n_src: int, n_dst: int) -> tuple[dict, dict]:
-    sr, sp, so, rb, nr, ss = (
+    _sr, sp, so, rb, nr, ss = (
         plan.col(c)
         for c in (
             "src_rank",
@@ -95,7 +94,7 @@ def _sizes(plan: Plan, n_src: int, n_dst: int) -> tuple[dict, dict]:
             "src_row_stride",
         )
     )
-    dr, dp, do, ds = (
+    _dr, dp, do, ds = (
         plan.col(c) for c in ("dst_rank", "dst_param", "dst_off", "dst_row_stride")
     )
     src_size = torch.zeros(len(plan.src_names), dtype=torch.int64)
@@ -278,7 +277,6 @@ def main() -> None:
         all_s = _gather_objects(stats)
         if rank == 0:
             rows = [s for s in all_s if s]
-            worst = max(rows, key=lambda s: float(s.get("first_issue_s", 0)))
             line = {
                 "iter": it,
                 "mode": mode,

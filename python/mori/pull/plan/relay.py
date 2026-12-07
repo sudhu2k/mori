@@ -91,8 +91,8 @@ def plan_relay(
         return []
 
     moved: list[Piece] = []
-    for link in by_link:
-        by_link[link].sort(key=lambda p: (-p[2], p[0], p[1]))
+    for pieces in by_link.values():
+        pieces.sort(key=lambda p: (-p[2], p[0], p[1]))
     done: set[tuple[str, str]] = set()
     while True:
         cand = [l for l in by_link if l not in done and by_link[l]]

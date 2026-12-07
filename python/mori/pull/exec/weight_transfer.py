@@ -89,11 +89,11 @@ def _new_engine(role: str, num_streams: int, rdma_host: str | None = None):
 
         eng = IOEngine(name, IOEngineConfig(host=str(rdma_host), port=0))
         cfg = RdmaBackendConfig(
-            qp_per_transfer=int(os.environ.get("MORI_PULL_RDMA_QPS", 4)),
+            qp_per_transfer=int(os.environ.get("MORI_PULL_RDMA_QPS", "4")),
             enable_notification=False,
         )
         # Unchunked multi-hundred-MB READs on ionic can complete before their data lands.
-        chunk_mb = int(os.environ.get("MORI_PULL_RDMA_CHUNK_MB", 16))
+        chunk_mb = int(os.environ.get("MORI_PULL_RDMA_CHUNK_MB", "16"))
         if chunk_mb > 0:
             cfg.enable_transfer_chunking = True
             cfg.chunk_bytes = chunk_mb << 20
@@ -500,7 +500,7 @@ def stage2_window(window: int | None) -> int:
     (no cap); a value <= 0 also means no cap. Permuted parameters are bounded by their
     staging slots and FP8 runs through ``MoriCheckpointReader``; neither uses this."""
     if window is None:
-        window = int(os.environ.get("MORI_PULL_XGMI_WINDOW", 0))
+        window = int(os.environ.get("MORI_PULL_XGMI_WINDOW", "0"))
     w = int(window)
     return w if w > 0 else 1 << 30
 
@@ -660,7 +660,7 @@ class MoriWeightReader:
                 & (remote_rows[:, _DS] != remote_rows[:, _RB])
                 & (
                     remote_rows[:, _RB]
-                    < int(os.environ.get("MORI_PULL_SMALL_ROW_KB", 64)) << 10
+                    < int(os.environ.get("MORI_PULL_SMALL_ROW_KB", "64")) << 10
                 )
             )
             spread &= ~torch.isin(

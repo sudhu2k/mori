@@ -202,7 +202,7 @@ class XgmiRelay:
             for r in i["rows"]:
                 row = rows[r].tolist()
                 relayable.append((r, row[_SRC], d, row[_RB] * row[_NR]))
-        piece = int(os.environ.get("MORI_PULL_RELAY_PIECE_MB", 32)) << 20
+        piece = int(os.environ.get("MORI_PULL_RELAY_PIECE_MB", "32")) << 20
         moved = plan_relay(relayable, src_gpu, dst_gpu, piece=piece)
         if not moved:
             self.setup_s = time.perf_counter() - t0

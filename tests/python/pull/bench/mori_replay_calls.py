@@ -62,8 +62,8 @@ def main() -> None:
     dist.init_process_group("gloo")
     rank, world = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(rank)
-    iters = int(os.environ.get("ITERS", 5))
-    which = int(os.environ.get("SYNC", -1))
+    iters = int(os.environ.get("ITERS", "5"))
+    which = int(os.environ.get("SYNC", "-1"))
     dumps = {
         p: load(p)
         for p in sorted(glob.glob(os.path.join(os.environ["DUMP"], "full.*.pkl")))
