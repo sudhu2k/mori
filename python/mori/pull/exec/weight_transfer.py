@@ -491,17 +491,11 @@ def _connect(sources: list, role: str, num_streams: int, rdma_host: str | None =
     return eng, remote
 
 
-def spread_enabled() -> bool:
-    return os.environ.get("MORI_PULL_SPREAD_BUFFER", "0") == "1"
-
-
 def stage2_window(window: int | None) -> int:
-    """Rounds of direct reads in flight: ``None`` -> ``MORI_PULL_XGMI_WINDOW``, else 0
-    (no cap); a value <= 0 also means no cap. Permuted parameters are bounded by their
-    staging slots and FP8 runs through ``MoriCheckpointReader``; neither uses this."""
-    if window is None:
-        window = int(os.environ.get("MORI_PULL_XGMI_WINDOW", "0"))
-    w = int(window)
+    """Rounds of direct reads in flight; ``None`` or a value <= 0 means no cap.
+    Permuted parameters are bounded by their staging slots and FP8 runs through
+    ``MoriCheckpointReader``; neither uses this."""
+    w = int(window or 0)
     return w if w > 0 else 1 << 30
 
 
@@ -644,57 +638,6 @@ class MoriWeightReader:
         self.strided = bool(strided) and hasattr(self.eng, "batch_read_strided")
         remote_rows = read[~is_local]
         remote_idx = read_idx[~is_local]
-        # Without strided reads, rows contiguous at the source but of small rows at a
-        # destination stride are read one by one, or, with MORI_PULL_SPREAD_BUFFER=1,
-        # read whole into a buffer and spread by a local copy once their round has
-        # landed.
-        self.unstage: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = defaultdict(
-            list
-        )
-        unstage_rows: list[tuple[list, int]] = []
-        fill = 0
-        if not self.strided and spread_enabled():
-            spread = (
-                (remote_rows[:, _NR] > 1)
-                & (remote_rows[:, _SS] == remote_rows[:, _RB])
-                & (remote_rows[:, _DS] != remote_rows[:, _RB])
-                & (
-                    remote_rows[:, _RB]
-                    < int(os.environ.get("MORI_PULL_SMALL_ROW_KB", "64")) << 10
-                )
-            )
-            spread &= ~torch.isin(
-                remote_rows[:, _DP], torch.tensor(sorted(self.views), dtype=torch.int64)
-            )
-            for r in remote_rows[spread].tolist():
-                unstage_rows.append((r, fill))
-                fill += -(-r[_RB] * r[_NR] // 256) * 256
-            remote_rows = remote_rows[~spread]
-            remote_idx = remote_idx[~spread]
-        self.unstage_buf = torch.empty(
-            max(fill, 256), dtype=torch.uint8, device=self.device
-        )
-        self.unstage_mem = (
-            _register(
-                self.eng,
-                self.unstage_buf.data_ptr(),
-                self.unstage_buf.numel(),
-                self.device,
-            )
-            if unstage_rows
-            else None
-        )
-        for r, off in unstage_rows:
-            src = self.unstage_buf[off : off + r[_RB] * r[_NR]].view(r[_NR], r[_RB])
-            dst = _flat(self.tensors[r[_DP]])
-            self.unstage[r[_ROUND]].append(
-                (
-                    dst.as_strided(
-                        (r[_NR], r[_RB]), (r[_DS], 1), dst.storage_offset() + r[_DO]
-                    ),
-                    src,
-                )
-            )
         self.relay = None
         if relay is not None:
             from mori.pull.exec.relay import XgmiRelay, relay_wanted
@@ -745,31 +688,14 @@ class MoriWeightReader:
                         )
                     )
                 at_ = off + m
-        self.entries += [
-            (
-                r[_ROUND],
-                r[_SRC],
-                -1,
-                off,
-                r[_SP],
-                r[_SO],
-                r[_RB] * r[_NR],
-                1,
-                r[_RB] * r[_NR],
-                r[_RB] * r[_NR],
-            )
-            for r, off in unstage_rows
-        ]
-        self.staging_bytes += fill if unstage_rows else 0
-
         direct_entries = [e for e in self.entries if e[2] not in self.views]
         self.calls, self.calls_by_src = _read_calls_by_src(
             direct_entries,
             by_rank,
             remote,
             self.local,
-            lambda dp: 0 if dp < 0 else at[dp],
-            lambda dp: self.unstage_mem if dp < 0 else self.local,
+            lambda dp: at[dp],
+            lambda dp: self.local,
         )
         self.call_rounds = sorted({e[0] for e in direct_entries})
         # Per permuted tensor and slot: all its reads as one batch (rounds merged).
@@ -838,7 +764,6 @@ class MoriWeightReader:
         tm = {"issue_s": 0.0, "issue_max_s": 0.0, "issue_max_round": -1.0}
         tm.update({"first_issue_s": -1.0, "drain_s": 0.0, "issues": 0.0})
         tm.update({"gate_parts_issued": 0.0})
-        unstage_left: dict[int, int] = defaultdict(int)
 
         def drain(statuses) -> None:
             t = time.perf_counter()
@@ -890,18 +815,10 @@ class MoriWeightReader:
             for args in staged:
                 place(*args)
 
-        def landed(rnd, statuses) -> None:
-            drain(statuses)
-            unstage_left[rnd] -= 1
-            if unstage_left[rnd] == 0:
-                for d, s in self.unstage.get(rnd, ()):
-                    d.copy_(s)
-
-        def enqueue(rnd, statuses) -> None:
+        def enqueue(statuses) -> None:
             while len(pending) >= self.window:
-                landed(*pending.pop(0))
-            unstage_left[rnd] += 1
-            pending.append((rnd, statuses))
+                drain(pending.pop(0))
+            pending.append(statuses)
 
         holder_gate = (
             gate is not None
@@ -958,11 +875,11 @@ class MoriWeightReader:
                             f"holders for round {rnd} among {sorted(remaining)}"
                         )
                     call = _merge_calls([p for h in ready for p in by_holder[h]])
-                    enqueue(rnd, issue(call, rnd))
+                    enqueue(issue(call, rnd))
                     tm["gate_parts_issued"] += 1
                     remaining -= ready
                 if rnd in relayed:
-                    enqueue(rnd, list(relay.issue(rnd)))
+                    enqueue(list(relay.issue(rnd)))
                 continue
 
             if gate is not None and (rnd in calls or rnd in relayed):
@@ -971,9 +888,9 @@ class MoriWeightReader:
                 statuses = issue(calls.get(rnd), rnd)
                 if rnd in relayed:
                     statuses = [*statuses, *relay.issue(rnd)]
-                enqueue(rnd, statuses)
-        for args in pending:
-            landed(*args)
+                enqueue(statuses)
+        for statuses in pending:
+            drain(statuses)
         t_direct = time.perf_counter() - t0
         stage(
             [

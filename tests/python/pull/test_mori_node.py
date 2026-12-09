@@ -106,7 +106,6 @@ def _fetched(node):
 
 
 def test_plan_node_mirrors_each_range_once_on_rail(monkeypatch):
-    monkeypatch.setenv("MORI_PULL_NODE_PACK", "0")
     plan = _plan()
     node = plan_node(plan, _exports(), [0, 1], [0, 1], _SMALL)
     fetched = _fetched(node)
@@ -139,7 +138,6 @@ def test_plan_node_mirrors_each_range_once_on_rail(monkeypatch):
 
 
 def test_plan_node_reads_local_trainers_without_mirrors(monkeypatch):
-    monkeypatch.setenv("MORI_PULL_NODE_PACK", "0")
     plan = _plan()
     node = plan_node(plan, _exports(), [0, 1], [0, 1], _SMALL, local=[0])
     # Everything trainer rank 0 holds is read from it over XGMI; only source 4,
@@ -502,13 +500,11 @@ def test_node_exchange_gathers_across_processes_without_a_group():
 @pytest.mark.parametrize("in_place", [True, False], ids=["in-place", "mirrors-only"])
 @pytest.mark.parametrize("permuted", [False, True], ids=["as-loaded", "permuted"])
 @pytest.mark.parametrize("rails", [[0, 1], [0, 5]])
-@pytest.mark.parametrize("pack", [True, False], ids=["packed", "unpacked"])
-def test_node_sync_reads_every_row(mori, monkeypatch, rails, permuted, in_place, pack):
+def test_node_sync_reads_every_row(mori, monkeypatch, rails, permuted, in_place):
     """With ``permuted``, vLLM transposes ``d0`` (64 x 64 bytes) after loading: the
     reader stages it and moves it into place, as on one node, its bytes fetched
     straight into the staging slot. Otherwise source 0 lands straight in ``d0``.
-    With in-place landing off, both go through the mirror. With ``pack``, mirrors
-    hold their strided reads contiguously once landed."""
+    With in-place landing off, both go through the mirror."""
     monkeypatch.setattr(
         mn,
         "_rails",
@@ -518,7 +514,6 @@ def test_node_sync_reads_every_row(mori, monkeypatch, rails, permuted, in_place,
         ),
     )
     monkeypatch.setenv("MORI_PULL_RDMA_IN_PLACE", "1" if in_place else "0")
-    monkeypatch.setenv("MORI_PULL_NODE_PACK", "1" if pack else "0")
     monkeypatch.setenv("MORI_PULL_SLOW_SYNC_S", "0")
     monkeypatch.setattr(torch.cuda, "memory_snapshot", list)
     gen = torch.Generator().manual_seed(0)
@@ -556,7 +551,7 @@ def test_node_sync_reads_every_row(mori, monkeypatch, rails, permuted, in_place,
                 window=2,
                 batch=_BIG,
             )
-            _TENSORS.extend([r.mirror, *r.reader.slots, r.reader.unstage_buf])
+            _TENSORS.extend([r.mirror, *r.reader.slots])
             readers[d] = r
             for _ in range(2):  # trainer weights change between syncs
                 group.barrier.wait()
@@ -655,7 +650,7 @@ def test_node_sync_reads_local_trainer_over_xgmi(mori, monkeypatch, permuted):
                 batch=_BIG,
                 local_trainers=[0],
             )
-            _TENSORS.extend([r.mirror, *r.reader.slots, r.reader.unstage_buf])
+            _TENSORS.extend([r.mirror, *r.reader.slots])
             readers[d] = r
             for _ in range(2):
                 group.barrier.wait()
@@ -736,7 +731,7 @@ def test_node_sync_engine_split_over_machines(mori, monkeypatch):
                 window=2,
                 batch=_BIG,
             )
-            _TENSORS.extend([r.mirror, *r.reader.slots, r.reader.unstage_buf])
+            _TENSORS.extend([r.mirror, *r.reader.slots])
             r.sync()
             ref = read_hashes(rows, {q: _flat(t) for q, t in src.items()}, 5, 6, 10)
             assert torch.equal(r.hashes(), ref)
@@ -872,7 +867,7 @@ def test_node_debug_finds_bytes_written_after_completion(
         for q, n in _SRC_NB.items()
     }
     for t in src.values():  # no sentinel bytes in the weights themselves
-        t[(t == mn._MIRROR_FILL) | (t == mn._SCRATCH_FILL)] = 0
+        t[t == mn._MIRROR_FILL] = 0
     for s, q in ((s, q) for s in (0, 1) for q in _SRC_NB if s in _HOLDERS[q]):
         _MEMS[(s, q)] = src[q]
     plan, exports = _plan(), _exports()
@@ -925,7 +920,7 @@ def test_node_debug_finds_bytes_written_after_completion(
                 window=2,
                 batch=_BIG,
             )
-            _TENSORS.extend([r.mirror, *r.reader.slots, r.reader.unstage_buf])
+            _TENSORS.extend([r.mirror, *r.reader.slots])
             readers[d] = r
             group.barrier.wait()
             r.sync()
@@ -1050,7 +1045,7 @@ def test_node_sync_flags_batches_while_a_read_blocks(mori, monkeypatch, poller):
                 batch=_SMALL,
                 timeout_s=1.0,
             )
-            _TENSORS.extend([r.mirror, *r.reader.slots, r.reader.unstage_buf])
+            _TENSORS.extend([r.mirror, *r.reader.slots])
             group.barrier.wait()
             r.sync()
             rights[d] = all(
@@ -1212,7 +1207,6 @@ def test_weight_reader_issues_holder_parts_as_ready(monkeypatch):
     reader.calls = [_merge_for_test(reader.calls_by_src[0])]
     reader.call_rounds = [0]
     reader.direct_copies = {}
-    reader.unstage = {}
     reader.fetched = []
     reader.staged = []
     reader.staged_rounds = {}
@@ -1276,7 +1270,6 @@ def test_direct_copies_wait_for_own_mirror_gate(monkeypatch):
     reader.calls = []
     reader.call_rounds = []
     reader.direct_copies = {0: [(10, (dst, mirror))]}
-    reader.unstage = {}
     reader.fetched = []
     reader.staged = []
     reader.staged_rounds = {}
@@ -1310,23 +1303,13 @@ def test_direct_copies_wait_for_own_mirror_gate(monkeypatch):
     assert st["seconds"] >= 0.0
 
 
-def test_xgmi_window_defaults_env_and_no_cap(monkeypatch):
+def test_xgmi_window_caps_or_not():
     from mori.pull.exec.node_reader import _xgmi_window
 
-    monkeypatch.delenv("MORI_PULL_XGMI_WINDOW", raising=False)
-    assert _xgmi_window(None) == 1 << 30
-    monkeypatch.setenv("MORI_PULL_XGMI_WINDOW", "5")
-    assert _xgmi_window(None) == 5
     assert _xgmi_window(3) == 3
-    # window <= 0 means no cap on stage-2 rounds in flight.
-    assert _xgmi_window(0) == _xgmi_window(-1) == 1 << 30
+    # None or <= 0 means no cap on stage-2 rounds in flight.
+    assert _xgmi_window(None) == _xgmi_window(0) == _xgmi_window(-1) == 1 << 30
     # The one-node reader and the node reader share one rule.
     from mori.pull.exec.weight_transfer import stage2_window
 
     assert _xgmi_window is stage2_window
-    monkeypatch.setenv("MORI_PULL_XGMI_WINDOW", "3")
-    assert (
-        stage2_window(None) == 3
-        and stage2_window(2) == 2
-        and stage2_window(0) == 1 << 30
-    )

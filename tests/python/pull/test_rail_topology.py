@@ -56,13 +56,13 @@ def test_bus_order_gives_every_gpu_its_own_nic_on_a_flat_vm():
     assert match_nics(gpus, nics, paths, numa) == [f"ionic_{k}" for k in range(8)]
 
 
-def test_mori_matches_by_visible_position_when_hops_tie():
+def test_matching_over_the_node_ignores_the_visible_order():
     gpus, nics, paths, numa = _flat()
     order = [0, 2, 1, 3, 7, 4, 5, 6]  # vLLM's devices in a DAPO run
     visible = [gpus[i] for i in order]
     assert match_nics(visible, nics, paths, numa) == [f"ionic_{k}" for k in range(8)]
     r = rails_of(nics, gpus[2], visible, gpus, paths, numa)  # rank 1, on GPU 2
-    assert (r.nic, r.rail, r.own_nic, r.own_rail) == ("ionic_1", 1, "ionic_2", 2)
+    assert (r.nic, r.rail, r.own_nic, r.own_rail) == ("ionic_2", 2, "ionic_2", 2)
 
 
 def test_hops_pick_the_own_nic_in_any_order_on_bare_metal():
@@ -73,14 +73,19 @@ def test_hops_pick_the_own_nic_in_any_order_on_bare_metal():
         assert r.nic == r.own_nic == f"ionic_{gpus.index(g)}" and r.rail == r.own_rail
 
 
-def test_a_process_with_one_gpu_takes_the_best_nic_and_its_own_is_known():
+def test_a_process_with_one_gpu_reads_through_its_own_nic():
     gpus, nics, paths, numa = _flat()
     r = rails_of(nics, gpus[5], [gpus[5]], gpus, paths, numa)
-    assert (r.nic, r.own_nic) == ("ionic_4", "ionic_5")  # first numa-1 NIC by name
+    assert (r.nic, r.own_nic) == ("ionic_5", "ionic_5")
 
 
-def test_a_mori_matching_over_the_host_gives_every_process_its_own_nic(monkeypatch):
-    monkeypatch.setenv("MORI_PULL_NIC_MATCH", "node")
+def test_without_the_node_gpu_list_nics_match_over_the_visible_gpus():
+    gpus, nics, paths, numa = _flat()
+    r = rails_of(nics, gpus[5], [gpus[5]], [], paths, numa)
+    assert (r.nic, r.own_nic) == ("ionic_4", "")  # first numa-1 NIC by name
+
+
+def test_every_process_reads_through_its_own_nic():
     gpus, nics, paths, numa = _flat()
     for visible in (
         [gpus[5]],
@@ -168,8 +173,7 @@ def test_node_gpus_follow_kfd_order_not_bus_order(tmp_path):
     ]
 
 
-def test_kfd_order_decides_the_own_nic_when_hops_tie(monkeypatch):
-    monkeypatch.setenv("MORI_PULL_NIC_MATCH", "node")
+def test_kfd_order_decides_the_own_nic_when_hops_tie():
     gpus, nics, paths, numa = _flat()
     kfd_order = [gpus[i] for i in (1, 0, 2, 3, 5, 4, 6, 7)]
     r = rails_of(nics, gpus[1], [gpus[1]], kfd_order, paths, numa)
@@ -213,8 +217,8 @@ def test_gpu_rail_reads_sysfs(tmp_path, monkeypatch):
     r = rt.gpu_rail(0, root)
     assert (r.bus, r.nic, r.rail, r.own_nic, r.own_rail) == (
         "0002:00:02.0",
-        "ionic_0",
-        0,
+        "ionic_1",
+        1,
         "ionic_1",
         1,
     )

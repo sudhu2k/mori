@@ -25,5 +25,5 @@ registered source tensors, with nothing running on the source per transfer.
 
 ``plan``: the plan format and its schedule (rounds, owners, node routing, relays,
 shard cuts) and topology. ``exec``: the MORI-IO readers and sources that run a plan.
-``torch``: the torch helpers both use (views, packing, a reference ``apply_plan``).
+``torch``: the torch helpers both use (views and a reference ``apply_plan``).
 """

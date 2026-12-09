@@ -199,24 +199,16 @@ def test_tensor_digest_independent_of_chunking(n):
 
 
 @pytest.mark.parametrize("engine, strided", [(_Engine, True), (_StridedEngine, False)])
-@pytest.mark.parametrize("spread", [False, True])
-def test_plain_reads_without_strided_api_or_when_off(
-    mori, monkeypatch, engine, strided, spread
-):
-    """The strided row is contiguous at the source: by default one read per row; with
-    the spread buffer, one read into it."""
+def test_plain_reads_without_strided_api_or_when_off(mori, engine, strided):
+    """The strided row is contiguous at the source: one read per row."""
     mori(engine)
-    monkeypatch.setenv("MORI_PULL_SPREAD_BUFFER", "1" if spread else "0")
     r = _reader(strided=strided)
-    assert not r.strided and len(r.entries) == (2 if spread else 4)
+    assert not r.strided and len(r.entries) == 4
     r.sync()
     ((kind, lo, ro, sz),) = r.eng.calls
     assert kind == "plain"
     reads = sorted((a, b, n) for g in zip(lo, ro, sz) for a, b, n in zip(*g))
-    if spread:
-        assert reads == [(0, 0, 48), (96, 64, 32)]
-    else:
-        assert reads == [(0, 0, 16), (32, 16, 16), (64, 32, 16), (96, 64, 32)]
+    assert reads == [(0, 0, 16), (32, 16, 16), (64, 32, 16), (96, 64, 32)]
     assert r.bytes == 3 * 16 + 32
 
 
@@ -231,13 +223,10 @@ class _PlainCopyEngine(_Engine):
         return [_Status() for _ in sz]
 
 
-def test_plain_reads_spread_destination_strided_rows_after_their_round(
-    mori, monkeypatch
-):
+def test_plain_reads_land_destination_strided_rows(mori, monkeypatch):
     import ctypes
 
     mori(_PlainCopyEngine)
-    monkeypatch.setenv("MORI_PULL_SPREAD_BUFFER", "1")
     monkeypatch.setattr(
         mwt,
         "_register",

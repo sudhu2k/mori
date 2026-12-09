@@ -20,4 +20,4 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Torch helpers for plans and executors: views, mirror packing, ``apply_plan``."""
+"""Torch helpers for plans and executors: views and ``apply_plan``."""

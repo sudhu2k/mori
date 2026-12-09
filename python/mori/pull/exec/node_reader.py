@@ -79,7 +79,6 @@ from mori.pull.exec.weight_transfer import (
 from mori.pull.plan.exports import SourceExport
 from mori.pull.plan.node import (
     _ALIGN,
-    _aligned,
     in_place_enabled,
     merge_pieces,
     plan_node,
@@ -88,17 +87,16 @@ from mori.pull.plan.node import (
 )
 from mori.pull.plan.plan import _DO, _DP, _DS, _NR, _RB, _ROUND, _SP, _SRC, Plan
 from mori.pull.plan.topology import gpu_rail
-from mori.pull.torch.pack import apply_pack
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["MoriNodeReader", "NodeExchange"]
 
-# MORI_PULL_NODE_DEBUG=1: mirrors and packing scratch filled with these bytes before
-# every sync, mirror hashes checked per 1 MB chunk when each network batch completes
-# and again MORI_PULL_NODE_DEBUG_DELAY_MS later, before packing.
+# MORI_PULL_NODE_DEBUG=1: mirrors filled with this byte before every sync, mirror
+# hashes checked per 1 MB chunk when each network batch completes and again
+# MORI_PULL_NODE_DEBUG_DELAY_MS later.
 _DEBUG_CHUNK = 1 << 20
-_MIRROR_FILL, _SCRATCH_FILL = 0xA5, 0x5A
+_MIRROR_FILL = 0xA5
 
 
 def _rails(sources: list, exchange: Callable[[Any], list], device: int):
@@ -385,7 +383,7 @@ class MoriNodeReader:
         desc, mem = bytes(self.xgmi.get_engine_desc().pack()), bytes(
             self.mirror_mem.pack()
         )
-        ext = node.view_extent or node.extent
+        ext = node.extent
         peers = exchange(
             [
                 SourceExport(
@@ -403,16 +401,6 @@ class MoriNodeReader:
             s: {q: self.mirror[o : o + ext[(s, q)]] for q, o in mine[s].items()}
             for s in hosted
         }
-        # Packing: one scratch buffer for the largest run, on a stream of its own.
-        self.pack = node.pack[me] if node.pack else {}
-        runs = [p for ps in self.pack.values() for p in ps]
-        self.pack_bytes = int(sum(p.nbytes * p.elem for p in runs))
-        self.scratch = torch.empty(
-            _aligned(max((p.nbytes * p.elem for p in runs), default=0)),
-            dtype=torch.uint8,
-            device=self.device,
-        )
-        self.pack_stream = torch.cuda.Stream(self.device) if runs else None
         mine_rows = node.rows[:, 0] == self.dst_rank
         node_plan = Plan(plan.dst_names, plan.src_names, node.rows, plan.meta)
         others = [e for i, es in enumerate(peers) if i != me for e in es]
@@ -603,16 +591,15 @@ class MoriNodeReader:
                 s["debug_missing"].append((i, chunks[j], int(n2[j])))
 
     def _debug_dest(self) -> torch.Tensor:
-        """Per debug row: mirror- and scratch-sentinel half-words in its vLLM destination."""
+        """Per debug row: mirror-sentinel half-words in its vLLM destination."""
         a = int.from_bytes(bytes([_MIRROR_FILL]) * 2, "little", signed=True)
-        b = int.from_bytes(bytes([_SCRATCH_FILL]) * 2, "little", signed=True)
         out = []
         for r in self.debug_rows:
             v = self.debug_dst[r[_DP]].as_strided(
                 (r[_NR], r[_RB] // 2), (max(r[_DS] // 2, 1), 1), r[_DO] // 2
             )
-            out.append(torch.stack([(v == a).sum(), (v == b).sum()]))
-        return torch.stack(out).cpu() if out else torch.zeros(0, 2, dtype=torch.int64)
+            out.append((v == a).sum().view(1))
+        return torch.stack(out).cpu() if out else torch.zeros(0, 1, dtype=torch.int64)
 
     def _debug_report(self, before: torch.Tensor) -> None:
         s, (src_names, dst_names) = self._sync, self.names
@@ -632,8 +619,8 @@ class MoriNodeReader:
         )
         rows = "; ".join(
             f"{dst_names[r[_DP]]} at {r[_DO]} <- trainer rank {r[_SRC]} {src_names[r[_SP]]} "
-            f"round {r[_ROUND]}: {int(after[j, 0] - before[j, 0])} mirror and "
-            f"{int(after[j, 1] - before[j, 1])} scratch sentinel half-words"
+            f"round {r[_ROUND]}: {int(after[j, 0] - before[j, 0])} mirror sentinel "
+            f"half-words"
             for j in gained[:4]
             for r in [self.debug_rows[j]]
         )
@@ -836,21 +823,9 @@ class MoriNodeReader:
                 )
             if self.debug:
                 self._debug_batch(len(s["ready"]))
-            self._pack(len(s["ready"]))
             s["ready"].append(time.perf_counter() - s["t0"])
             self.signals.landed[self.me] = s["v"] << _FLAG_BITS | len(s["ready"])
             block = False
-
-    def _pack(self, batch: int) -> None:
-        """Pack the mirror runs network batch ``batch`` completes, before it is flagged."""
-        runs = self.pack.get(batch)
-        if not runs:
-            return
-        t = time.perf_counter()
-        with torch.cuda.stream(self.pack_stream):
-            apply_pack(self.mirror, self.scratch, runs)
-        self.pack_stream.synchronize()
-        self._sync["pack_s"] += time.perf_counter() - t
 
     def _fetch(self, unit: int, slot: int) -> list:
         """Issue staging unit ``unit``'s network reads into reader slot ``slot``."""
@@ -939,7 +914,6 @@ class MoriNodeReader:
         release_s = time.perf_counter() - t0
         if self.debug:
             self.mirror.fill_(_MIRROR_FILL)
-            self.scratch.fill_(_SCRATCH_FILL)
             before = self._debug_dest()
             torch.cuda.synchronize(self.device)
         sig.landed[me] = v << _FLAG_BITS
@@ -953,7 +927,6 @@ class MoriNodeReader:
             "failures": [],
             "wait_s": 0.0,
             "gate_s": 0.0,
-            "pack_s": 0.0,
             "polled": time.perf_counter(),
             "max_gap": 0.0,
             "gap_at": 0.0,
@@ -1028,8 +1001,6 @@ class MoriNodeReader:
             "net_s": net_s,
             "gate_wait_s": s["gate_s"],
             "direct_s": st.get("direct_s", 0.0),
-            "pack_s": s["pack_s"],
-            "pack_bytes": float(self.pack_bytes),
             "poll_gap_s": s["max_gap"],
             **{
                 k: st[k]

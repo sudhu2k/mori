@@ -50,8 +50,6 @@ previous version. There is no barrier.
 from __future__ import annotations
 
 import bisect
-import itertools
-import math
 import os
 from collections import defaultdict
 from collections.abc import Collection, Mapping
@@ -74,7 +72,7 @@ from mori.pull.plan.plan import (
     Plan,
 )
 
-__all__ = ["NodePlan", "PackRun", "merge_pieces", "plan_node", "row_pieces"]
+__all__ = ["NodePlan", "merge_pieces", "plan_node", "row_pieces"]
 
 _ALIGN = 256
 
@@ -89,12 +87,6 @@ def batch_bytes() -> int:
 
 def in_place_enabled() -> bool:
     return os.environ.get("MORI_PULL_RDMA_IN_PLACE", "1") != "0"
-
-
-def pack_enabled() -> bool:
-    """Pack strided mirror regions after they land (opt-in). Off, stage 2 reads them in
-    place: with ``batch_read_strided`` where MORI has it, else one read per row."""
-    return os.environ.get("MORI_PULL_NODE_PACK", "0") == "1"
 
 
 def _aligned(n: int) -> int:
@@ -116,10 +108,7 @@ class NodePlan:
     other positions read first. ``land_bytes[L]``: the bytes it lands in place.
     ``staged``: rows the reader fetches over the network straight into its staging
     slots (permuted params, checkpoint tensors), in none of the batches;
-    ``stage_bytes[L]``: their bytes. ``pack[L]``: network batch -> the runs position
-    ``L`` packs in its mirror once that batch has landed (``_plan_packing``);
-    ``view_extent``: the bytes exported per mirrored source, past ``extent`` where a
-    run's packed rows now read from it. ``local``: rows reading a trainer rank on this
+    ``stage_bytes[L]``: their bytes. ``local``: rows reading a trainer rank on this
     node over XGMI, which has no position in ``host``.
     """
 
@@ -136,21 +125,7 @@ class NodePlan:
     land_bytes: list[int] = field(default_factory=list)
     staged: torch.Tensor | None = None
     stage_bytes: list[int] = field(default_factory=list)
-    pack: list[dict[int, list[PackRun]]] = field(default_factory=list)
-    view_extent: dict[tuple[int, int], int] = field(default_factory=dict)
     local: torch.Tensor | None = None
-
-
-@dataclass
-class PackRun:
-    """One packing step in a mirror, in units of ``elem`` bytes: each copy (scratch
-    offset, mirror offset, shape, strides) gathers into the scratch buffer, which
-    then goes back to the mirror at ``lo`` (``nbytes`` in all)."""
-
-    lo: int
-    nbytes: int
-    elem: int
-    copies: list[tuple[int, int, tuple[int, ...], tuple[int, ...]]]
 
 
 def plan_node(
@@ -334,21 +309,7 @@ def plan_node(
     stage_bytes = [0] * len(group)
     for r in rows[staged].tolist():
         stage_bytes[pos[r[0]]] += r[_RB] * r[_NR]
-    pack: list[dict[int, list[PackRun]]] = [{} for _ in group]
-    view_extent = dict(extent)
     local_rows = torch.tensor([r[_SP] in local_q for r in rl], dtype=torch.bool)
-    if pack_enabled() and not fp8:
-        last = {q: max(batch_of[(q, lo)] for lo, _ in spans[q]) for q in mirrored_q}
-        pack = _plan_packing(
-            rows,
-            ~direct_rows & ~local_rows,
-            choice,
-            offsets,
-            extent,
-            last,
-            pos,
-            view_extent,
-        )
     return NodePlan(
         list(group),
         rows,
@@ -363,8 +324,6 @@ def plan_node(
         land_bytes,
         staged,
         stage_bytes,
-        pack,
-        view_extent,
         local_rows,
     )
 
@@ -395,162 +354,6 @@ def merge_pieces(ks: list) -> list[tuple[tuple[int, ...], list[int]]]:
                 continue
         merged.append((k, list(idx)))
     return merged
-
-
-def _plan_packing(
-    rows: torch.Tensor,
-    mirrored: torch.Tensor,
-    choice: Mapping[int, tuple[int, int]],
-    offsets: Mapping[tuple[int, int], int],
-    extent: Mapping[tuple[int, int], int],
-    last: Mapping[int, int],
-    pos: Mapping[int, int],
-    view_extent: dict[tuple[int, int], int],
-) -> list[dict[int, list[PackRun]]]:
-    """Packing of the mirrors, so that the node plan's strided reads from them become
-    contiguous ones; rewrites ``rows`` (and ``view_extent``) to read the packed bytes.
-
-    A mirrored source is packable if every read of it either is the only one touching
-    its bytes or shares them with reads of the same row count and stride whose row
-    pieces are column ranges of that stride, identical or disjoint (a TP split), with
-    at least one strided read whose destination rows are contiguous. Runs of
-    packable sources adjacent in one mirror, from one trainer rank and landed by the
-    same network batch, are packed together: each distinct read's bytes are laid
-    out contiguously from the run's start, ordered by (destination param, first
-    reader, destination offset), so a reader's reads of one param from the run are
-    one range. Every read of a run then reads from its first source, landing with
-    that batch; the host packs the run once the batch has landed."""
-    import numpy as np
-
-    rl = rows.tolist()
-    flags = mirrored.tolist()
-    by_q: dict[int, list[int]] = defaultdict(list)
-    for i, r in enumerate(rl):
-        if flags[i]:
-            by_q[r[_SP]].append(i)
-    pats: dict[int, dict[tuple[int, int, int, int], list[int]]] = {}
-    for q, idx in by_q.items():
-        ps: dict[tuple[int, int, int, int], list[int]] = {}
-        good = True
-        for i in idx:
-            r = rl[i]
-            nr, rb, ss = r[_NR], r[_RB], r[_SS]
-            if nr == 1 or ss == rb:
-                key = (r[_SO], 1, rb * nr, rb * nr)
-            elif r[_DS] != rb or ss < rb:
-                good = False
-                break
-            else:
-                key = (r[_SO], nr, rb, ss)
-            ps.setdefault(key, []).append(i)
-        if not good or all(k[1] == 1 for k in ps):
-            continue
-        groups: list[list[tuple[int, int, int, int]]] = []
-        end = -1
-        for k in sorted(ps):
-            so, nr, rb, ss = k
-            hi = so + (nr - 1) * ss + rb
-            if groups and so < end:
-                groups[-1].append(k)
-                end = max(end, hi)
-            else:
-                groups.append([k])
-                end = hi
-        for g in groups:
-            if len(g) == 1:
-                continue
-            nr, ss = g[0][1], g[0][3]
-            if any(k[1] != nr or k[3] != ss or k[1] == 1 for k in g):
-                good = False
-                break
-            b = g[0][0]
-            iv = sorted((k[0] - b, k[0] - b + k[2]) for k in g)
-            if iv[-1][1] > ss or any(a[1] > c[0] for a, c in itertools.pairwise(iv)):
-                good = False
-                break
-        if good:
-            pats[q] = ps
-
-    out: list[dict[int, list[PackRun]]] = [
-        {} for _ in range(max(pos.values(), default=-1) + 1)
-    ]
-    runs: list[list] = []
-    cur: list | None = None
-    for k in sorted(extent, key=lambda k: (choice[k[1]][1], offsets[k])):
-        s, q = k
-        if q not in pats:
-            cur = None
-            continue
-        tag = (choice[q][1], s, last[q])
-        if cur is not None and cur[0] == tag and cur[2] == offsets[k]:
-            cur[1].append(q)
-        else:
-            cur = [tag, [q], 0]
-            runs.append(cur)
-        cur[2] = offsets[k] + _aligned(extent[k])
-
-    for (at, s, rnd), qs, _ in runs:
-        anchor = offsets[(s, qs[0])]
-        items = []
-        for q in qs:
-            base = offsets[(s, q)]
-            for (so, nr, rb, ss), idx in pats[q].items():
-                f = min(idx, key=lambda i: (pos[rl[i][0]], rl[i][_DP], rl[i][_DO]))
-                items.append(
-                    (
-                        (rl[f][_DP], pos[rl[f][0]], rl[f][_DO]),
-                        base + so,
-                        nr,
-                        rb,
-                        ss,
-                        idx,
-                    )
-                )
-        items.sort(key=lambda x: x[0])
-        packed, fill = [], 0
-        for _, x, nr, rb, ss, idx in items:
-            packed.append(fill)
-            for i in idx:
-                rows[i, _SP], rows[i, _SO], rows[i, _ROUND] = qs[0], fill, rnd
-                rows[i, _SS] = rows[i, _RB]
-            fill += nr * rb
-        # Consecutive reads of one shape whose mirror offsets form a grid: one copy each.
-        copies = []
-        j = 0
-        while j < len(items):
-            nr, rb, ss = items[j][2:5]
-            k = j
-            while k < len(items) and items[k][2:5] == (nr, rb, ss):
-                k += 1
-            xs = np.array([it[1] for it in items[j:k]], dtype=np.int64)
-            for x0, dims, n in _factor(xs):
-                copies.append(
-                    (
-                        packed[j],
-                        x0,
-                        tuple(d for d, _ in dims) + (nr, rb),
-                        tuple(st for _, st in dims) + (ss, 1),
-                    )
-                )
-                j += n
-        g = math.gcd(anchor, fill)
-        for so, x0, sh, st in copies:
-            g = math.gcd(g, so, x0, sh[-1], *st[:-1])
-        elem = next(e for e in (8, 4, 2, 1) if g % e == 0)
-        copies = [
-            (
-                so // elem,
-                x0 // elem,
-                sh[:-1] + (sh[-1] // elem,),
-                tuple(v // elem for v in st[:-1]) + (1,),
-            )
-            for so, x0, sh, st in copies
-        ]
-        out[at].setdefault(rnd, []).append(
-            PackRun(anchor // elem, fill // elem, elem, copies)
-        )
-        view_extent[(s, qs[0])] = max(view_extent[(s, qs[0])], fill)
-    return out
 
 
 def _factor(xs) -> list[tuple[int, list[tuple[int, int]], int]]:

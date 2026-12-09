@@ -32,8 +32,9 @@ on the NIC with the same index. A GPU's own NIC is the one that match gives it w
 every GPU of the node visible, in the order HIP numbers them: KFD topology node order,
 which can differ from PCI bus order. A NIC reading another GPU's memory crosses
 the host's PCIe fabric, which hypervisors may hide (all devices under one root).
-MORI builds whose matcher pairs NICs over every GPU of the host and then looks up the
-visible ones give each GPU its own NIC; ``MORI_PULL_NIC_MATCH=node`` says MORI is one.
+MORI matches over every GPU of the host and then looks up the visible ones
+(ROCm/mori#1123), so each GPU gets its own NIC whichever GPUs a process sees; this
+module models that. Without the node's GPU list it falls back to the visible ones.
 """
 
 from __future__ import annotations
@@ -255,7 +256,7 @@ def rails_of(
     build."""
     active = sorted(n.name for n in nics if n.gbps > 0)
     seen = mori_allowed(nics, mori_devices)
-    if os.environ.get("MORI_PULL_NIC_MATCH", "visible") == "node" and gpu in node:
+    if gpu in node:
         nic = match_nics(node, seen, paths, numa)[list(node).index(gpu)]
     else:
         nic = match_nics(visible, seen, paths, numa)[list(visible).index(gpu)]
