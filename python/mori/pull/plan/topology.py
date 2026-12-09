@@ -223,15 +223,6 @@ def gpu_bus(device: int) -> str:
     return _visible_gpus()[int(device)]
 
 
-def hip_version() -> int:
-    """The HIP runtime's version, major * 10**7 + minor * 10**5 + patch."""
-    hip = _hip()
-    v = ctypes.c_int(0)
-    if hip.hipRuntimeGetVersion(ctypes.byref(v)) != 0:
-        return 0
-    return int(v.value)
-
-
 def mori_allowed(nics: Sequence[Nic], spec: str | None) -> list[Nic]:
     """The NICs MORI's RDMA backend sees under ``MORI_RDMA_DEVICES=spec``."""
     names = {s.strip() for s in (spec or "").lstrip("^").split(",") if s.strip()}

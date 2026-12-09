@@ -640,7 +640,7 @@ class MoriWeightReader:
         remote_idx = read_idx[~is_local]
         self.relay = None
         if relay is not None:
-            from mori.pull.exec.relay import XgmiRelay, relay_wanted
+            from mori.pull.exec.relay import XgmiRelay
 
             contiguous = (remote_rows[:, _NR] == 1) | (
                 (remote_rows[:, _DS] == remote_rows[:, _RB])
@@ -661,7 +661,7 @@ class MoriWeightReader:
                 relay["group"],
                 relay["exchange"],
                 relay["key"],
-                enabled=relay_wanted(),
+                enabled=hasattr(self.eng, "batch_copy"),
             )
             if not self.relay.on:
                 self.relay = None

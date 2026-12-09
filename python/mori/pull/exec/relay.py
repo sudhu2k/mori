@@ -30,10 +30,9 @@ trainer -> k -> j through k's copy engines, with no buffer and no kernel. Rank j
 skips those pieces and, before its sync returns, waits until every rank relaying for
 it has flagged that sync done in a per-node shared-memory counter.
 
-Needs HIP 7.15 or later (ROCm/rocm-systems#4073): older HIP picks a copy's engine
-number from the source GPU's table and runs it on the issuing GPU, so relay copies
-share engines with that GPU's own reads and gain nothing. ``MORI_PULL_RELAY``:
-``auto`` (default: HIP 7.15+), ``1`` (on regardless), ``0`` (off).
+Needs ``IOEngine.batch_copy``. HIP before 7.15 (ROCm/rocm-systems#4073) runs a
+relay copy on the issuing GPU's engines with its own reads, so relaying gains nothing
+there, but costs nothing either: the copies take as long as the direct reads.
 """
 
 from __future__ import annotations
@@ -51,25 +50,9 @@ import torch
 
 from mori.pull.plan.relay import plan_relay
 
-__all__ = ["XgmiRelay", "relay_wanted"]
+__all__ = ["XgmiRelay"]
 
 logger = logging.getLogger(__name__)
-
-_HIP_RELAY = 7 * 10**7 + 15 * 10**5
-
-
-def relay_wanted() -> bool:
-    mode = os.environ.get("MORI_PULL_RELAY", "auto").strip().lower()
-    if mode in ("0", "off", "false", ""):
-        return False
-    if mode in ("1", "on", "true"):
-        return True
-    from mori.pull.plan.topology import hip_version
-
-    try:
-        return hip_version() >= _HIP_RELAY
-    except OSError:
-        return False
 
 
 class _Counters:
