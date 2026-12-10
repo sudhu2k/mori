@@ -968,6 +968,9 @@ class MoriNodeReader:
             if poller is not None:
                 s["stop"] = True
                 poller.join()
+        if not self.checkpoint and self.reader.defer_derived and self.reader.derived:
+            self.reader.place_derived()
+            torch.cuda.synchronize(self.device)
         net_s = s["ready"][-1] if s["ready"] else 0.0
         if self.debug:
             torch.cuda.synchronize(self.device)

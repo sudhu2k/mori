@@ -24,9 +24,11 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
-__all__ = ["apply_view", "unapply_view"]
+__all__ = ["apply_view", "is_view_of", "unapply_view"]
 
 
 def apply_view(
@@ -50,3 +52,23 @@ def unapply_view(view: dict, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor
         view["sizes"], view["strides"], out.storage_offset() + view["offset"]
     ).copy_(y.reshape(view["sizes"]))
     return out
+
+
+def is_view_of(view: dict, dst: torch.Tensor, src: torch.Tensor) -> bool:
+    """Whether ``dst`` already is ``apply_view(view, src)`` in ``src``'s own memory, so
+    writing ``src`` updates it (vLLM MLA's ``W_UK_T`` over ``kv_b_proj``)."""
+    if (
+        dst.dtype != src.dtype
+        or dst.device != src.device
+        or not src.is_contiguous()
+        or dst.untyped_storage().data_ptr() != src.untyped_storage().data_ptr()
+        or math.prod(view["sizes"]) != dst.numel()
+    ):
+        return False
+    want = torch.arange(src.numel()).as_strided(
+        view["sizes"], view["strides"], view["offset"]
+    )
+    have = torch.tensor(dst.storage_offset() - src.storage_offset())
+    for n, s in zip(dst.shape, dst.stride()):
+        have = have.unsqueeze(-1) + torch.arange(n) * s
+    return torch.equal(have.reshape(-1), want.reshape(-1))

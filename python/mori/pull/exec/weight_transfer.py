@@ -30,7 +30,10 @@ sides' sizes, and turns each round into one ``IOEngine.batch_read`` across all
 (source rank, registration) pairs. Nothing runs on the trainer per sync.
 Parameters the engine permutes after loading (AITER's MoE shuffle) are read in
 their loader-stage layout into a staging slot, one tensor at a time, and moved
-into place by the plan's strided view. Engines that rebuild their parameters from
+into place by the plan's strided view. A parameter the engine builds from another
+one (vLLM MLA's ``W_UK_T`` of ``kv_b_proj``) is a view naming that ``src``: nothing
+is read for it, and it is copied from the source after the reads unless the engine
+already holds it in the source's memory. Engines that rebuild their parameters from
 the checkpoint each sync (vLLM online FP8) get a plan into checkpoint tensors
 instead: ``MoriCheckpointReader`` stages them and hands them to the engine's loader.
 
@@ -57,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 from mori.pull.plan.plan import Plan
 from mori.pull.plan.topology import gpu_rail
-from mori.pull.torch.views import apply_view, unapply_view
+from mori.pull.torch.views import apply_view, is_view_of, unapply_view
 
 __all__ = [
     "MoriCheckpointReader",
@@ -558,11 +561,30 @@ class MoriWeightReader:
         if stale:
             raise ValueError(
                 f"MORI weight plan cannot sync {len(stale)} rollout parameters "
-                f"(neither copies nor permutations of trainer weights), e.g. "
+                f"(neither copies nor views of trainer weights), e.g. "
                 f"{stale[:5]}"
             )
         self.tensors = {q: params[plan.dst_names[q]] for q in used}
         views = plan.meta.get("views") or {}
+        # Views of another parameter (``src``), e.g. vLLM MLA's W_UK_T of kv_b_proj:
+        # nothing is read for them. One the engine holds in its source's own memory is
+        # updated by the source's reads; any other is copied from it after them.
+        self.derived: list[tuple[dict, torch.Tensor, torch.Tensor]] = []
+        self.aliased = 0
+        for n, view in views.items():
+            src = view.get("src")
+            if src is None or (n not in params and src not in names):
+                continue
+            if n not in params:
+                raise KeyError(f"rollout engine lacks {n}, a view of {src}")
+            if src not in names:
+                raise ValueError(
+                    f"{n} is a view of {src}, which rank {dst_rank} does not sync"
+                )
+            if is_view_of(view, params[n], params[src]):
+                self.aliased += 1
+            else:
+                self.derived.append((view, params[n], params[src]))
         # Permuted parameters: read in their loader-stage layout into a staging slot,
         # then moved into place by one strided copy (``apply_view``).
         self.views = {
@@ -570,6 +592,8 @@ class MoriWeightReader:
         }
         none = torch.zeros(self.rows.shape[0], dtype=torch.bool)
         mask = none if in_place is None else in_place.to(torch.bool)
+        # Rows written in place land after ``sync``: their owner calls ``place_derived``.
+        self.defer_derived = bool(mask.any())
         ext = none if fetched is None else fetched.to(torch.bool)
         read = self.rows[~(mask | ext)]
         read_idx = torch.nonzero(plan.col("dst_rank") == self.dst_rank).flatten()[
@@ -902,6 +926,8 @@ class MoriWeightReader:
                 for q, c in self.staged
             ]
         )
+        if not self.defer_derived:
+            self.place_derived()
         torch.cuda.synchronize(self.device)
         if failures:
             raise RuntimeError(
@@ -926,8 +952,16 @@ class MoriWeightReader:
             "reads": float(len(self.entries)),
             "direct_s": t_direct,
             "permuted": float(len(self.staged) + len(self.fetched)),
+            "derived": float(len(self.derived)),
+            "aliased": float(self.aliased),
             "gbps": self.bytes / seconds / 1e9 if seconds > 0 else 0.0,
         }
+
+    def place_derived(self) -> None:
+        """Copy each view of another parameter from its source, once every read of the
+        sources has landed."""
+        for view, dst, src in self.derived:
+            dst.copy_(apply_view(view, src.reshape(-1)).view(dst.shape))
 
     def hashes(self) -> torch.Tensor:
         """Hash of every plan read for this rank, in plan row order. A permuted tensor's

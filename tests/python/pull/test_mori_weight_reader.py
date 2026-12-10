@@ -240,3 +240,39 @@ def test_plain_reads_land_destination_strided_rows(mori, monkeypatch):
     want.as_strided((3, 16), (32, 1)).copy_(_SRC[:48].view(3, 16))
     want[96:] = _SRC[64:96]
     assert torch.equal(r.tensors[0], want)
+
+
+_T_VIEW = {"sizes": [8, 16], "strides": [1, 8], "offset": 0, "src": "w"}
+
+
+@pytest.mark.parametrize("aliased", [True, False])
+def test_view_of_another_parameter_follows_its_source(mori, monkeypatch, aliased):
+    """``wt`` is ``w`` transposed (vLLM MLA's W_UK_T of kv_b_proj): nothing is read
+    for it; held in ``w``'s memory it needs nothing, else it is copied after the reads."""
+    import ctypes
+
+    mori(_PlainCopyEngine)
+    monkeypatch.setattr(
+        mwt,
+        "_register",
+        lambda eng, ptr, nbytes, device: torch.frombuffer(
+            (ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8
+        ),
+    )
+    w = torch.zeros(128, dtype=torch.uint8)
+    wt = w.view(16, 8).t() if aliased else torch.zeros(8, 16, dtype=torch.uint8)
+    plan = Plan(["w"], ["a"], _ROWS.clone(), {"views": {"wt": dict(_T_VIEW)}})
+    src = SourceExport(0, b"eng", [b"mem"], {0: (0, 0, 96)})
+    r = MoriWeightReader(plan, 0, {"w": w, "wt": wt}, [src])
+    assert (r.aliased, len(r.derived)) == ((1, 0) if aliased else (0, 1))
+    stats = r.sync()
+    assert torch.equal(wt, w.view(16, 8).t())
+    assert bool(w.any()) and stats["derived"] == (0.0 if aliased else 1.0)
+
+
+def test_view_of_another_parameter_must_exist_in_the_engine(mori):
+    mori(_StridedEngine)
+    plan = Plan(["w"], ["a"], _ROWS.clone(), {"views": {"wt": dict(_T_VIEW)}})
+    src = SourceExport(0, b"eng", [b"mem"], {0: (0, 0, 96)})
+    with pytest.raises(KeyError, match="a view of w"):
+        MoriWeightReader(plan, 0, {"w": torch.zeros(128, dtype=torch.uint8)}, [src])
