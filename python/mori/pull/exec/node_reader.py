@@ -73,8 +73,10 @@ from mori.pull.exec.weight_transfer import (
     _new_engine,
     _read_calls,
     _register,
+    cast_dtypes,
     check_bounds,
     stage2_window,
+    staged_nbytes,
 )
 from mori.pull.plan.exports import SourceExport
 from mori.pull.plan.node import (
@@ -247,10 +249,9 @@ class MoriNodeReader:
                     f"rollout engine lacks {len(missing)} plan params, "
                     f"e.g. {missing[:5]}"
                 )
+            casts = cast_dtypes(plan)
             dst_nbytes = {
-                q: params[plan.dst_names[q]].numel()
-                * params[plan.dst_names[q]].element_size()
-                for q in used
+                q: staged_nbytes(params[plan.dst_names[q]], casts, q) for q in used
             }
         # Against the trainers' sizes; the reader checks the mirrors'.
         check_bounds(

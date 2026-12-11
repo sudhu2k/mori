@@ -248,7 +248,8 @@ _T_VIEW = {"sizes": [8, 16], "strides": [1, 8], "offset": 0, "src": "w"}
 @pytest.mark.parametrize("aliased", [True, False])
 def test_view_of_another_parameter_follows_its_source(mori, monkeypatch, aliased):
     """``wt`` is ``w`` transposed (vLLM MLA's W_UK_T of kv_b_proj): nothing is read
-    for it; held in ``w``'s memory it needs nothing, else it is copied after the reads."""
+    for it; held in ``w``'s memory it needs nothing, else it is copied after the reads.
+    """
     import ctypes
 
     mori(_PlainCopyEngine)
@@ -268,6 +269,138 @@ def test_view_of_another_parameter_follows_its_source(mori, monkeypatch, aliased
     stats = r.sync()
     assert torch.equal(wt, w.view(16, 8).t())
     assert bool(w.any()) and stats["derived"] == (0.0 if aliased else 1.0)
+
+
+def test_view_of_another_parameter_may_require_grad(mori, monkeypatch):
+    """A derived view the engine keeps as a parameter that requires grad is written
+    in place, as a loader writes ``param.data``, and stays a leaf."""
+    import ctypes
+
+    mori(_PlainCopyEngine)
+    monkeypatch.setattr(
+        mwt,
+        "_register",
+        lambda eng, ptr, nbytes, device: torch.frombuffer(
+            (ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8
+        ),
+    )
+    w = torch.nn.Parameter(torch.zeros(64, dtype=torch.float16))
+    wt = torch.nn.Parameter(torch.zeros(8, 8, dtype=torch.float16))
+    view = {"sizes": [8, 8], "strides": [1, 8], "offset": 0, "src": "w"}
+    plan = Plan(["w"], ["a"], _ROWS.clone(), {"views": {"wt": view}})
+    src = SourceExport(0, b"eng", [b"mem"], {0: (0, 0, 96)})
+    r = MoriWeightReader(plan, 0, {"w": w, "wt": wt}, [src])
+    assert len(r.derived) == 1
+    r.sync()
+    bits = w.detach().view(torch.int16)
+    assert bool(bits.any())
+    assert torch.equal(wt.detach().view(torch.int16), bits.view(8, 8).t().contiguous())
+    assert wt.is_leaf and wt.grad_fn is None
+
+
+def test_padded_view_is_staged_in_a_zeroed_slot(mori, monkeypatch):
+    """No read covers a padded view's padding (vLLM pads AITER MoE weights and needs
+    the padding zero), so its slot is zeroed before the reads, whatever it held."""
+    import ctypes
+
+    mori(_PlainCopyEngine)
+    monkeypatch.setattr(
+        mwt,
+        "_register",
+        lambda eng, ptr, nbytes, device: torch.frombuffer(
+            (ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "Event",
+        lambda: types.SimpleNamespace(record=lambda: None, synchronize=lambda: None),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda *a: types.SimpleNamespace(synchronize=lambda: None),
+    )
+    # _ROWS writes bytes 0-15, 32-47, 64-79 and 96-127; 48 B are padding.
+    view = {"sizes": [8, 16], "strides": [16, 1], "offset": 0, "padded": 48}
+    plan = Plan(["w"], ["a"], _ROWS.clone(), {"views": {"w": view}})
+    w = torch.full((128,), 7, dtype=torch.uint8)
+    src = SourceExport(0, b"eng", [b"mem"], {0: (0, 0, 96)})
+    r = MoriWeightReader(plan, 0, {"w": w}, [src])
+    for s in r.slots:
+        s.fill_(255)
+    r.sync()
+    want = torch.zeros(128, dtype=torch.uint8)
+    want.as_strided((3, 16), (32, 1)).copy_(_SRC[:48].view(3, 16))
+    want[96:] = _SRC[64:96]
+    assert torch.equal(w, want)
+
+
+_F32 = torch.randn(16, generator=torch.Generator().manual_seed(0))
+_CAST = {
+    "sizes": [16],
+    "strides": [1],
+    "offset": 0,
+    "cast_from": "float32",
+    "cast_to": "bfloat16",
+}
+
+
+class _F32Engine(_Engine):
+    """Does the reads from b"mem" holding ``_F32``."""
+
+    def batch_read(self, ld, lo, rd, ro, sz, uids):
+        src = _F32.view(torch.uint8)
+        for dst, los, _, ros, szs in zip(ld, lo, rd, ro, sz):
+            for a, b, n in zip(los, ros, szs):
+                dst[a : a + n] = src[b : b + n]
+        return [_Status() for _ in sz]
+
+
+def _cast_plan():
+    rows = torch.tensor([[0, 0, 0, 0, 0, 0, 0, 64, 1, 64, 64]])
+    return Plan(["b"], ["a"], rows, {"views": {"b": dict(_CAST)}})
+
+
+def test_cast_is_read_in_its_source_dtype_and_rounded(mori, monkeypatch):
+    """A float32 trainer bias into vLLM's bfloat16 one: 64 B land in a float32 slot,
+    placing them rounds as the loader's copy_ does, and both sides hash the rounded
+    values."""
+    import ctypes
+
+    mori(_F32Engine)
+    monkeypatch.setattr(
+        mwt,
+        "_register",
+        lambda eng, ptr, nbytes, device: torch.frombuffer(
+            (ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "Event",
+        lambda: types.SimpleNamespace(record=lambda: None, synchronize=lambda: None),
+    )
+    # vLLM's e_score_correction_bias is a leaf parameter that requires grad.
+    b = torch.nn.Parameter(torch.zeros(16, dtype=torch.bfloat16))
+    plan = _cast_plan()
+    src = SourceExport(0, b"eng", [b"mem"], {0: (0, 0, 64)})
+    r = MoriWeightReader(plan, 0, {"b": b}, [src])
+    assert r.staging_bytes >= 64
+    stats = r.sync()
+    assert torch.equal(b, _F32.to(torch.bfloat16)) and stats["casts"] == 1.0
+    source = object.__new__(mwt.MoriWeightSource)
+    source.plan, source.src_rank, source.tensors = plan, 0, {0: _F32}
+    idx, want = source.hashes()[0]
+    assert idx.tolist() == [0] and torch.equal(r.hashes(), want)
+
+
+def test_cast_into_an_engine_tensor_of_another_dtype_is_refused(mori):
+    mori(_F32Engine)
+    src = SourceExport(0, b"eng", [b"mem"], {0: (0, 0, 64)})
+    b = torch.zeros(16, dtype=torch.float16)
+    with pytest.raises(ValueError, match="differ from the plan's casts"):
+        MoriWeightReader(_cast_plan(), 0, {"b": b}, [src])
 
 
 def test_view_of_another_parameter_must_exist_in_the_engine(mori):

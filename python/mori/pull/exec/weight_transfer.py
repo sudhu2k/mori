@@ -30,7 +30,9 @@ sides' sizes, and turns each round into one ``IOEngine.batch_read`` across all
 (source rank, registration) pairs. Nothing runs on the trainer per sync.
 Parameters the engine permutes after loading (AITER's MoE shuffle) are read in
 their loader-stage layout into a staging slot, one tensor at a time, and moved
-into place by the plan's strided view. A parameter the engine builds from another
+into place by the plan's strided view. A cast, a view with ``cast_from`` (vLLM keeps
+some trainer float32 tensors in bfloat16), is staged in that dtype and rounded by the
+same move, as the engine's loader rounds it. A parameter the engine builds from another
 one (vLLM MLA's ``W_UK_T`` of ``kv_b_proj``) is a view naming that ``src``: nothing
 is read for it, and it is copied from the source after the reads unless the engine
 already holds it in the source's memory. Engines that rebuild their parameters from
@@ -138,6 +140,23 @@ def _allocation_of(ptr: int, segments: list[tuple[int, int]]) -> tuple[int, int]
 
 def _flat(t: torch.Tensor) -> torch.Tensor:
     return t.detach().view(-1).view(torch.uint8)
+
+
+def cast_dtypes(plan: Plan) -> dict[int, tuple[torch.dtype, torch.dtype]]:
+    """Plan destination params read in another dtype than their own (a view's
+    ``cast_from``, e.g. a float32 trainer bias into vLLM's bfloat16 one): param ->
+    (dtype of its reads, its own dtype)."""
+    at = {n: q for q, n in enumerate(plan.dst_names)}
+    return {
+        at[n]: (getattr(torch, v["cast_from"]), getattr(torch, v["cast_to"]))
+        for n, v in (plan.meta.get("views") or {}).items()
+        if "cast_from" in v and n in at
+    }
+
+
+def staged_nbytes(t: torch.Tensor, casts: Mapping, q: int) -> int:
+    """Bytes of param ``q``'s reads: ``t``'s, in its cast's source dtype if it has one."""
+    return t.numel() * (casts[q][0].itemsize if q in casts else t.element_size())
 
 
 def _gpu_bus(device: int) -> str:
@@ -259,15 +278,29 @@ class MoriWeightSource:
             )
 
     def hashes(self) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
-        """Per rollout rank: (plan row indices read from this rank, their hashes)."""
+        """Per rollout rank: (plan row indices read from this rank, their hashes).
+        A cast's reads are hashed as the rollout holds them: rounded to its dtype."""
         rows = self.plan.rows
         out = {}
         flat = {q: _flat(t) for q, t in self.tensors.items()}
+        casts = cast_dtypes(self.plan)
+        rounded: dict[torch.dtype, dict[int, torch.Tensor]] = {}
         for d in sorted(set(rows[:, 0].tolist())):
             idx = torch.nonzero(
                 (rows[:, 0] == d) & (rows[:, _SRC] == self.src_rank)
             ).flatten()
-            out[d] = (idx, read_hashes(rows[idx], flat, _SP, _SO, _SS))
+            h = read_hashes(rows[idx], flat, _SP, _SO, _SS)
+            for i, r in enumerate(rows[idx].tolist()):
+                if r[_DP] not in casts:
+                    continue
+                to = casts[r[_DP]][1]
+                q = r[_SP]
+                by = rounded.setdefault(to, {})
+                if q not in by:
+                    t = self.tensors[q].detach()
+                    by[q] = _flat(t.to(to).to(t.dtype))
+                h[i] = read_hashes(rows[idx[i : i + 1]], by, _SP, _SO, _SS)[0]
+            out[d] = (idx, h)
         return out
 
 
@@ -590,6 +623,18 @@ class MoriWeightReader:
         self.views = {
             q: views[plan.dst_names[q]] for q in used if plan.dst_names[q] in views
         }
+        # Casts are permuted parameters read in their source dtype: placing them out of
+        # the slot with copy_ rounds them as the engine's loader does.
+        self.casts = {q: c for q, c in cast_dtypes(plan).items() if q in self.views}
+        wrong = [
+            f"{plan.dst_names[q]} ({self.tensors[q].dtype}, plan {to})"
+            for q, (_, to) in self.casts.items()
+            if self.tensors[q].dtype != to
+        ]
+        if wrong:
+            raise ValueError(
+                f"rollout dtypes differ from the plan's casts: {wrong[:5]}"
+            )
         none = torch.zeros(self.rows.shape[0], dtype=torch.bool)
         mask = none if in_place is None else in_place.to(torch.bool)
         # Rows written in place land after ``sync``: their owner calls ``place_derived``.
@@ -620,7 +665,7 @@ class MoriWeightReader:
         )
         check_bounds(
             read,
-            {q: t.numel() * t.element_size() for q, t in self.tensors.items()},
+            {q: staged_nbytes(t, self.casts, q) for q, t in self.tensors.items()},
             src_nbytes,
             plan,
         )
@@ -643,10 +688,7 @@ class MoriWeightReader:
         at = {q: t.data_ptr() - lo for q, t in self.tensors.items()}
         # Slots: one tensor's reads land in one while another is moved into place.
         slot_bytes = max(
-            (
-                self.tensors[q].numel() * self.tensors[q].element_size()
-                for q in self.views
-            ),
+            (staged_nbytes(self.tensors[q], self.casts, q) for q in self.views),
             default=0,
         )
         self.slots = [
@@ -819,8 +861,8 @@ class MoriWeightReader:
             drain(statuses)
             t = self.tensors[q]
             self._local_copies(q, self.slots[slot])
-            src = self.slots[slot][: t.numel() * t.element_size()].view(t.dtype)
-            apply_view(self.views[q], src, t)
+            src = self.slots[slot][: staged_nbytes(t, self.casts, q)]
+            apply_view(self.views[q], src.view(self._staged_dtype(q)), t.detach())
             done[slot] = torch.cuda.Event()
             done[slot].record()
 
@@ -831,6 +873,12 @@ class MoriWeightReader:
                 turn[0] += 1
                 if done[slot] is not None:
                     done[slot].synchronize()
+                if self.views[q].get("padded"):
+                    # No read covers the padding, and the engine needs it zero; the
+                    # memset must land before the reads do.
+                    nbytes = staged_nbytes(self.tensors[q], self.casts, q)
+                    self.slots[slot][:nbytes].zero_()
+                    torch.cuda.current_stream(self.device).synchronize()
                 if gate is not None and rnd is not None:
                     gate(rnd)
                 staged.append((q, slot, start(slot)))
@@ -954,14 +1002,21 @@ class MoriWeightReader:
             "permuted": float(len(self.staged) + len(self.fetched)),
             "derived": float(len(self.derived)),
             "aliased": float(self.aliased),
+            "casts": float(len(self.casts)),
             "gbps": self.bytes / seconds / 1e9 if seconds > 0 else 0.0,
         }
+
+    def _staged_dtype(self, q: int) -> torch.dtype:
+        """The dtype param ``q`` is staged in: its cast's source dtype, or its own."""
+        return self.casts[q][0] if q in self.casts else self.tensors[q].dtype
 
     def place_derived(self) -> None:
         """Copy each view of another parameter from its source, once every read of the
         sources has landed."""
         for view, dst, src in self.derived:
-            dst.copy_(apply_view(view, src.reshape(-1)).view(dst.shape))
+            dst.detach().copy_(
+                apply_view(view, src.detach().reshape(-1)).view(dst.shape)
+            )
 
     def hashes(self) -> torch.Tensor:
         """Hash of every plan read for this rank, in plan row order. A permuted tensor's
@@ -974,8 +1029,8 @@ class MoriWeightReader:
             mine = dp == q
             direct &= ~mine
             t = self.tensors[q]
-            nbytes = t.numel() * t.element_size()
-            loader = self.slots[0][:nbytes].view(t.dtype)
+            nbytes = staged_nbytes(t, self.casts, q)
+            loader = self.slots[0][:nbytes].view(self._staged_dtype(q))
             unapply_view(view, t, loader)
             out[mine] = read_hashes(
                 self.rows[mine], {q: loader.view(torch.uint8)}, _DP, _DO, _DS

@@ -1211,6 +1211,7 @@ def test_weight_reader_issues_holder_parts_as_ready(monkeypatch):
     reader.staged = []
     reader.staged_rounds = {}
     reader.derived, reader.aliased, reader.defer_derived = [], 0, False
+    reader.casts = {}
     reader.relay = None
     reader.entries = []
     reader.bytes = 16
@@ -1275,6 +1276,7 @@ def test_direct_copies_wait_for_own_mirror_gate(monkeypatch):
     reader.staged = []
     reader.staged_rounds = {}
     reader.derived, reader.aliased, reader.defer_derived = [], 0, False
+    reader.casts = {}
     reader.relay = None
     reader.entries = []
     reader.bytes = 8

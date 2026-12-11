@@ -31,11 +31,13 @@ import torch
 __all__ = ["apply_view", "is_view_of", "unapply_view"]
 
 
+@torch.no_grad()
 def apply_view(
     view: dict, x: torch.Tensor, out: torch.Tensor | None = None
 ) -> torch.Tensor:
     """``x`` (flat) rearranged by a ``factor_view`` view: ``out[i] = x[perm[i]]``, as one
-    strided copy into ``out`` (contiguous, same numel) when given."""
+    strided copy into ``out`` (contiguous, same numel) when given. ``out`` may be a
+    parameter that requires grad (vLLM's ``e_score_correction_bias`` is one)."""
     src = x.as_strided(
         view["sizes"], view["strides"], x.storage_offset() + view["offset"]
     )
@@ -45,6 +47,7 @@ def apply_view(
     return out
 
 
+@torch.no_grad()
 def unapply_view(view: dict, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     """The inverse of ``apply_view``: ``out`` (flat) such that ``apply_view(view, out)``
     equals ``y``."""
